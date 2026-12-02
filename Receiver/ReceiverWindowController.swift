@@ -99,7 +99,9 @@ final class ReceiverWindowController: NSObject {
             detailLabel.stringValue = message
         }
         if case .connected = status {} else {
-            hintLabel.stringValue = NSLocalizedString("While connected, ⌃⌥⌘⌫ gives keyboard and mouse back to the iMac.", comment: "Receiver hint")
+            hintLabel.stringValue = InputCapture.isTrusted ? "" : NSLocalizedString(
+                "Allow iMacDisplay Receiver in System Preferences → Security & Privacy → Privacy → Accessibility, so every shortcut, special key and gesture reaches the Mac.",
+                comment: "Receiver hint")
         }
     }
 }

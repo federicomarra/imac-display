@@ -6,7 +6,7 @@
 "Pairing code" = "Codice di abbinamento";
 "Enter this code on “%@”." = "Inserisci questo codice su “%@”.";
 "Something went wrong" = "Qualcosa è andato storto";
-"While connected, ⌃⌥⌘⌫ gives keyboard and mouse back to the iMac." = "Durante la connessione, ⌃⌥⌘⌫ restituisce tastiera e mouse all'iMac.";
+"Allow iMacDisplay Receiver in System Preferences → Security & Privacy → Privacy → Accessibility, so every shortcut, special key and gesture reaches the Mac." = "Consenti iMacDisplay Receiver in Preferenze di Sistema → Sicurezza e Privacy → Privacy → Accessibilità, così ogni scorciatoia, tasto speciale e gesto arriva al Mac.";
 "About iMacDisplay Receiver" = "Informazioni su iMacDisplay Receiver";
 "Open at Login" = "Apri al login";
 "Forget Paired Macs" = "Dimentica i Mac abbinati";

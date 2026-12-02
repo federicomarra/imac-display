@@ -163,15 +163,30 @@ struct ReceiverStats: Codable {
 
 // MARK: - Input (iMac keyboard and mouse -> Mac)
 
+/// Trackpad gestures of the iMac, replayed on the Mac as the matching action.
+enum Gesture: UInt8 {
+    case previousSpace = 1
+    case nextSpace
+    case missionControl
+    case appExpose
+    case zoomIn
+    case zoomOut
+}
+
 enum InputEvent {
     /// Relative mouse motion in points.
     case mouseMove(dx: Float, dy: Float)
     /// button: 0 = left, 1 = right, 2+ = other.
     case mouseButton(button: UInt8, down: Bool, clickCount: UInt8)
-    case scroll(dx: Float, dy: Float, continuous: Bool)
+    /// phase / momentumPhase: raw CGScrollPhase / CGMomentumScrollPhase of trackpad scrolls,
+    /// so apps on the Mac can do their own two-finger swipe navigation.
+    case scroll(dx: Float, dy: Float, continuous: Bool, phase: UInt8, momentumPhase: UInt8)
     /// flags are NSEvent.ModifierFlags raw values, which match CGEventFlags.
     case key(keyCode: UInt16, down: Bool, flags: UInt64)
     case flagsChanged(keyCode: UInt16, flags: UInt64)
+    /// A special key (volume, brightness, play…): NX_SYSDEFINED subtype 8, data1 as macOS sends it.
+    case auxKey(data1: Int32, flags: UInt64)
+    case gesture(Gesture)
 
     func serialized() -> Data {
         var w = BinaryWriter()
@@ -180,12 +195,17 @@ enum InputEvent {
             w.write(UInt8(1)); w.write(dx); w.write(dy)
         case let .mouseButton(button, down, clickCount):
             w.write(UInt8(2)); w.write(button); w.write(UInt8(down ? 1 : 0)); w.write(clickCount)
-        case let .scroll(dx, dy, continuous):
+        case let .scroll(dx, dy, continuous, phase, momentumPhase):
             w.write(UInt8(3)); w.write(dx); w.write(dy); w.write(UInt8(continuous ? 1 : 0))
+            w.write(phase); w.write(momentumPhase)
         case let .key(keyCode, down, flags):
             w.write(UInt8(4)); w.write(keyCode); w.write(UInt8(down ? 1 : 0)); w.write(flags)
         case let .flagsChanged(keyCode, flags):
             w.write(UInt8(5)); w.write(keyCode); w.write(flags)
+        case let .auxKey(data1, flags):
+            w.write(UInt8(6)); w.write(data1); w.write(flags)
+        case let .gesture(gesture):
+            w.write(UInt8(7)); w.write(gesture.rawValue)
         }
         return w.data
     }
@@ -202,13 +222,21 @@ enum InputEvent {
             self = .mouseButton(button: b, down: d != 0, clickCount: c)
         case 3:
             guard let dx = r.readFloat(), let dy = r.readFloat(), let c = r.read(UInt8.self) else { return nil }
-            self = .scroll(dx: dx, dy: dy, continuous: c != 0)
+            // Phases were added later: older senders don't send them.
+            self = .scroll(dx: dx, dy: dy, continuous: c != 0,
+                           phase: r.read(UInt8.self) ?? 0, momentumPhase: r.read(UInt8.self) ?? 0)
         case 4:
             guard let k = r.read(UInt16.self), let d = r.read(UInt8.self), let f = r.read(UInt64.self) else { return nil }
             self = .key(keyCode: k, down: d != 0, flags: f)
         case 5:
             guard let k = r.read(UInt16.self), let f = r.read(UInt64.self) else { return nil }
             self = .flagsChanged(keyCode: k, flags: f)
+        case 6:
+            guard let d = r.read(Int32.self), let f = r.read(UInt64.self) else { return nil }
+            self = .auxKey(data1: d, flags: f)
+        case 7:
+            guard let raw = r.read(UInt8.self), let gesture = Gesture(rawValue: raw) else { return nil }
+            self = .gesture(gesture)
         default:
             return nil
         }

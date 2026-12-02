@@ -26,6 +26,10 @@ final class ReceiverAppDelegate: NSObject, NSApplicationDelegate {
     private var loginMenuItem: NSMenuItem?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // In case the previous run ended while the iMac's shortcuts were suspended.
+        InputCapture.setSystemShortcuts(enabled: true)
+        // Ask now: once a Mac is connected, the iMac's keyboard and mouse belong to it.
+        InputCapture.requestAccessibility()
         setUpLoginItem()
         buildMenu()
 
@@ -71,7 +75,8 @@ final class ReceiverAppDelegate: NSObject, NSApplicationDelegate {
         case .connected:
             wakeDisplay()
             windowController.show()
-            NSApp.presentationOptions = [.hideDock, .hideMenuBar, .disableProcessSwitching, .disableHideApplication]
+            NSApp.presentationOptions = [.hideDock, .hideMenuBar, .disableProcessSwitching,
+                                         .disableHideApplication, .disableForceQuit]
             input.start()
             if displaySleepAssertion == 0 {
                 IOPMAssertionCreateWithName(kIOPMAssertionTypePreventUserIdleDisplaySleep as CFString,
