@@ -191,6 +191,12 @@ final class ReceiverServer {
             authenticate(client)
             return
         }
+        // A new Mac can't pair while another one is connected: showing the code would give
+        // the keyboard and mouse back to the iMac, which happens only on disconnect.
+        guard active == nil else {
+            client.connection.sendJSON(.helloReply, makeReply(.pinRequired))
+            return
+        }
         let pin = currentPIN ?? Self.makePIN()
         currentPIN = pin
         publish(.pairing(pin: pin, senderName: hello.senderName))
