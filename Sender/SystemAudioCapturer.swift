@@ -92,10 +92,11 @@ final class SystemAudioCapturer {
         status = AudioDeviceCreateIOProcIDWithBlock(&procID, aggregateID, queue) { [weak self] _, inputData, _, _, _ in
             self?.process(inputData, channels: channels, nonInterleaved: nonInterleaved)
         }
-        guard status == noErr, procID != nil else {
+        guard status == noErr, let procID else {
             stop()
             throw AudioCaptureError.failed("io proc", status)
         }
+        Self.readOnlyTheTap(aggregateID, procID)
         status = AudioDeviceStart(aggregateID, procID)
         guard status == noErr else {
             stop()
@@ -119,8 +120,34 @@ final class SystemAudioCapturer {
         tapID = AudioObjectID(kAudioObjectUnknown)
     }
 
+    /// The aggregate also gets the output device's own inputs (the iMac's microphone, a
+    /// headset's mic): they come before the tap. Turn them off for this IOProc, so only the
+    /// tap is read and the app isn't treated as recording a microphone.
+    private static func readOnlyTheTap(_ device: AudioObjectID, _ procID: AudioDeviceIOProcID) {
+        var address = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyStreams,
+                                                 mScope: kAudioObjectPropertyScopeInput,
+                                                 mElement: kAudioObjectPropertyElementMain)
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(device, &address, 0, nil, &size) == noErr else { return }
+        let count = Int(size) / MemoryLayout<AudioStreamID>.size
+        guard count > 1, let offset = MemoryLayout<AudioHardwareIOProcStreamUsage>.offset(of: \.mStreamIsOn) else { return }
+        let length = offset + count * MemoryLayout<UInt32>.size
+        let raw = UnsafeMutableRawPointer.allocate(byteCount: length, alignment: 8)
+        defer { raw.deallocate() }
+        let usage = raw.bindMemory(to: AudioHardwareIOProcStreamUsage.self, capacity: 1)
+        usage.pointee.mIOProc = unsafeBitCast(procID, to: UnsafeMutableRawPointer.self)
+        usage.pointee.mNumberStreams = UInt32(count)
+        let isOn = (raw + offset).bindMemory(to: UInt32.self, capacity: count)
+        for index in 0..<count { isOn[index] = index == count - 1 ? 1 : 0 }
+        address.mSelector = kAudioDevicePropertyIOProcStreamUsage
+        let status = AudioObjectSetPropertyData(device, &address, 0, nil, UInt32(length), raw)
+        NSLog("iMacDisplay: capture reads input stream %d of %d (status %d)", count, count, status)
+    }
+
     private func process(_ inputData: UnsafePointer<AudioBufferList>, channels: Int, nonInterleaved: Bool) {
-        let buffers = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: inputData))
+        // The tap's buffers are the last ones; earlier ones belong to the device's own inputs.
+        let all = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: inputData))
+        let buffers = Array(all.suffix(nonInterleaved ? channels : 1))
         guard channels > 0, buffers.count > 0 else { return }
 
         if !nonInterleaved {

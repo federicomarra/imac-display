@@ -1,2 +1,3 @@
 /* Testi dei permessi di sistema */
 "NSLocalNetworkUsageDescription" = "iMacDisplay Receiver permette al tuo Mac di trovare questo iMac sulla rete locale.";
+"NSMicrophoneUsageDescription" = "iMacDisplay Receiver permette al Mac di usare il microfono di questo iMac quando un’app sul Mac ne ha bisogno.";

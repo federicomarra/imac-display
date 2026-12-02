@@ -21,6 +21,7 @@ enum MessageType: UInt8 {
     case audioFormat = 20       // JSON AudioFormatMessage
     case audioData = 21         // raw Float32 interleaved PCM, little-endian
     case audioVolume = 22       // JSON AudioVolumeMessage, sent both ways to keep volumes in sync
+    case micControl = 23        // JSON MicControlMessage: turn the iMac's microphone on or off
     case displayControl = 30    // JSON DisplayControlMessage
     case ping = 40              // 8-byte timestamp, echoed back as pong
 
@@ -31,6 +32,7 @@ enum MessageType: UInt8 {
     case requestKeyframe = 111  // empty
     case receiverStats = 112    // JSON ReceiverStats
     case displayState = 113     // JSON DisplayState
+    case micData = 120          // raw Float32 PCM, 48 kHz mono, little-endian (the driver's input format)
     case pong = 140             // echo of ping payload
 }
 
@@ -134,6 +136,16 @@ struct AudioVolumeMessage: Codable {
         guard let other else { return false }
         return abs(volume - other.volume) < 0.005 && muted == other.muted
     }
+}
+
+/// The Mac asks for the iMac's microphone only while an app on the Mac uses it.
+struct MicControlMessage: Codable {
+    var active: Bool
+}
+
+/// Sample rate of the microphone audio sent to the Mac (mono Float32).
+enum MicFormat {
+    static let sampleRate: Double = 48_000
 }
 
 // MARK: - Display adjustments (brightness, gamma, white point)

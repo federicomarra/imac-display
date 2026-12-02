@@ -9,8 +9,11 @@ enum AudioOutputDevice {
     static let deviceUID = "com.federicomarra.imacdisplay.audio.device"
     private static let driverBundleID = "com.federicomarra.imacdisplay.audiodriver"
     private static let installedURL = URL(fileURLWithPath: "/Library/Audio/Plug-Ins/HAL/iMacDisplay Audio.driver")
-    /// Custom property of the driver: the output's name, empty = no output.
+    /// Custom properties of the driver: the device's name (empty = no device), microphone
+    /// samples pushed by the app, and whether an app on the Mac is reading the microphone.
     private static let nameSelector: AudioObjectPropertySelector = 0x696D_644E // 'imdN'
+    private static let micSamplesSelector: AudioObjectPropertySelector = 0x696D_6441 // 'imdA'
+    private static let micInUseSelector: AudioObjectPropertySelector = 0x696D_6455 // 'imdU'
 
     // MARK: - Driver
 
@@ -67,7 +70,41 @@ enum AudioOutputDevice {
         return nil
     }
 
-    private static var pluginID: AudioObjectID? {
+    // MARK: - Microphone
+
+    /// Plays the iMac's microphone (Float32 48 kHz mono) on the device's input.
+    static func pushMic(_ samples: Data, to plugin: AudioObjectID) {
+        var value = samples as CFData
+        var address = Self.address(micSamplesSelector)
+        _ = withUnsafePointer(to: &value) {
+            AudioObjectSetPropertyData(plugin, &address, 0, nil, UInt32(MemoryLayout<CFData>.size), $0)
+        }
+    }
+
+    /// Whether some app on the Mac is reading the iMac's microphone right now.
+    static func isMicInUse(_ plugin: AudioObjectID) -> Bool {
+        var value: Unmanaged<CFPropertyList>?
+        var size = UInt32(MemoryLayout<Unmanaged<CFPropertyList>?>.size)
+        var address = Self.address(micInUseSelector)
+        guard AudioObjectGetPropertyData(plugin, &address, 0, nil, &size, &value) == noErr,
+              let inUse = value?.takeRetainedValue() as? Bool else { return false }
+        return inUse
+    }
+
+    /// Calls `onChange` on `queue` when apps start or stop using the microphone.
+    /// Call the returned closure to stop observing.
+    static func observeMicInUse(_ plugin: AudioObjectID, queue: DispatchQueue,
+                                onChange: @escaping (Bool) -> Void) -> () -> Void {
+        let listener: AudioObjectPropertyListenerBlock = { _, _ in onChange(isMicInUse(plugin)) }
+        var address = Self.address(micInUseSelector)
+        AudioObjectAddPropertyListenerBlock(plugin, &address, queue, listener)
+        return {
+            var address = Self.address(micInUseSelector)
+            AudioObjectRemovePropertyListenerBlock(plugin, &address, queue, listener)
+        }
+    }
+
+    static var pluginID: AudioObjectID? {
         translate(driverBundleID, with: kAudioHardwarePropertyTranslateBundleIDToPlugIn)
     }
 

@@ -71,6 +71,9 @@ final class StreamSession {
     private var stopObservingVolume: (() -> Void)?
     /// Last volume both sides agree on, so an echo isn't sent back (controlQueue).
     private var lastVolume: AudioVolumeMessage?
+    /// The audio driver, which plays the iMac's microphone on the device's input.
+    private var micPlugin: AudioObjectID?
+    private var stopObservingMic: (() -> Void)?
 
     init(connection: FramedConnection, reply: HelloReply, config: StreamConfig) {
         self.connection = connection
@@ -108,9 +111,18 @@ final class StreamSession {
         }
         try await capturer.start(displayID: displayID, width: currentSize.width, height: currentSize.height, fps: adaptive.frameRate)
 
-        // With the audio driver the iMac is an audio output of the Mac while connected
-        // (SenderController removes it on disconnect, so a restart doesn't lose it).
-        let device = AudioOutputDevice.publish(config.audio ? config.receiverName : nil)
+        // With the audio driver the iMac is a sound device of the Mac while connected: its
+        // speakers (when audio is on) and its microphone (always). SenderController removes
+        // it on disconnect, so a restart doesn't lose it.
+        let device = AudioOutputDevice.publish(config.receiverName)
+        if device != nil, let plugin = AudioOutputDevice.pluginID {
+            micPlugin = plugin
+            // The iMac's microphone is on only while an app on the Mac reads it.
+            stopObservingMic = AudioOutputDevice.observeMicInUse(plugin, queue: controlQueue) { [weak self] inUse in
+                self?.connection.sendJSON(.micControl, MicControlMessage(active: inUse))
+            }
+            connection.sendJSON(.micControl, MicControlMessage(active: AudioOutputDevice.isMicInUse(plugin)))
+        }
         if config.audio {
             if let device {
                 outputDevice = device
@@ -148,6 +160,8 @@ final class StreamSession {
         timer = nil
         stopObservingVolume?()
         stopObservingVolume = nil
+        stopObservingMic?()
+        stopObservingMic = nil
         audio.stop()
         injector.releaseAll()
         encoder?.invalidate()
@@ -172,6 +186,11 @@ final class StreamSession {
             injector.handle(event)
         case .requestKeyframe:
             forceKeyframe()
+        case .micData:
+            // Off the network queue: pushing to the driver is an IPC to Core Audio.
+            controlQueue.async {
+                if let plugin = self.micPlugin { AudioOutputDevice.pushMic(payload, to: plugin) }
+            }
         case .audioVolume:
             // The iMac's volume changed (or this is its value at connection): mirror it.
             guard let level = JSONCoding.decode(AudioVolumeMessage.self, from: payload) else { return }

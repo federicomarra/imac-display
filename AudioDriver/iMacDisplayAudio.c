@@ -1,9 +1,14 @@
-// iMacDisplay Audio: a Core Audio server plug-in that adds the connected iMac as an
-// audio output of the Mac, like the speakers of an HDMI monitor.
+// iMacDisplay Audio: a Core Audio server plug-in that adds the connected iMac to the Mac's
+// sound devices, like an HDMI monitor with speakers and a microphone.
 //
-// The device carries no audio itself: whatever apps play to it is discarded here and
-// captured by the iMacDisplay app with a process tap on this device, then streamed.
-// Volume and mute are plain controls; the app mirrors them to the iMac's system volume.
+// Output: whatever apps play to the device is discarded here and captured by the
+// iMacDisplay app with a process tap on this device, then streamed to the iMac. Volume and
+// mute are plain controls; the app mirrors them to the iMac's system volume.
+//
+// Input: the app pushes the iMac's microphone (48 kHz mono Float32) through the custom
+// property kProperty_MicSamples into a ring buffer that ReadInput plays back. The custom
+// property kProperty_MicInUse tells the app whether some app on the Mac is reading the
+// input, so the iMac's microphone is on only while it is used.
 //
 // The device exists only while the app is connected: the app sets the custom property
 // kProperty_DeviceName on the plug-in object to the iMac's name to publish it, and to
@@ -25,9 +30,10 @@
 enum {
     kObjectID_PlugIn = kAudioObjectPlugInObject,
     kObjectID_Device = 2,
-    kObjectID_Stream = 3,
+    kObjectID_Stream = 3,        // output (speakers)
     kObjectID_Volume = 4,
     kObjectID_Mute = 5,
+    kObjectID_InputStream = 6,   // input (microphone)
 };
 
 #define kDeviceUID "com.federicomarra.imacdisplay.audio.device"
@@ -35,13 +41,25 @@ enum {
 #define kManufacturer "iMacDisplay"
 #define kDefaultName "iMacDisplay"
 
-/// Custom property on the plug-in object: CFString name of the device, empty = no device.
+/// Custom properties on the plug-in object.
+/// CFString name of the device, empty = no device.
 static const AudioObjectPropertySelector kProperty_DeviceName = 'imdN';
+/// CFData of microphone samples (Float32 mono), set by the app.
+static const AudioObjectPropertySelector kProperty_MicSamples = 'imdA';
+/// CFBoolean: some app on the Mac is reading the input.
+static const AudioObjectPropertySelector kProperty_MicInUse = 'imdU';
 
 static const Float64 kSampleRate = 48000;
-static const UInt32 kChannels = 2;
+static const UInt32 kOutputChannels = 2;
+static const UInt32 kInputChannels = 1;
 static const UInt32 kZeroTimeStampPeriod = 16384;
 static const Float32 kMinDecibels = -64;
+
+/// Microphone ring buffer (341 ms) and how much audio is buffered against network jitter.
+#define kMicRingFrames 16384
+static const UInt64 kMicTargetFrames = 2400;    // 50 ms: raise if Wi-Fi crackles
+/// The input counts as unused this long after the last ReadInput.
+static const UInt64 kMicIdleNanoseconds = 500000000;
 
 #pragma mark - State
 
@@ -52,13 +70,24 @@ static atomic_uint gRefCount = 0;
 static CFStringRef gDeviceName = NULL;   // NULL = device not published
 static dispatch_source_t gOwnerWatch = NULL;
 static Boolean gStreamActive = true;
+static Boolean gInputStreamActive = true;
 static Float32 gVolume = 1;
 static UInt32 gMute = 0;
 
 static UInt32 gIOCount = 0;
 static Float64 gHostTicksPerFrame = 0;
+static Float64 gNanosecondsPerHostTick = 1;
 static UInt64 gAnchorHostTime = 0;
 static UInt64 gTimeStampCount = 0;
+
+// Microphone: one writer (property thread) and one reader (IO thread), lock-free.
+static Float32 gMicRing[kMicRingFrames];
+static _Atomic UInt64 gMicWritten = 0;      // frames ever written
+static UInt64 gMicRead = 0;                 // frames ever read (IO thread only)
+static Boolean gMicPlaying = false;         // IO thread only
+static _Atomic UInt64 gMicLastRead = 0;     // host time of the last ReadInput
+static Boolean gMicInUse = false;           // last value reported to the app (timer queue)
+static dispatch_source_t gMicWatch = NULL;
 
 static Boolean DevicePublished(void) {
     pthread_mutex_lock(&gMutex);
@@ -68,21 +97,29 @@ static Boolean DevicePublished(void) {
 }
 
 static Boolean IsDeviceObject(AudioObjectID objectID) {
-    return objectID == kObjectID_Device || objectID == kObjectID_Stream ||
-           objectID == kObjectID_Volume || objectID == kObjectID_Mute;
+    return objectID == kObjectID_Device || objectID == kObjectID_Stream || objectID == kObjectID_Volume ||
+           objectID == kObjectID_Mute || objectID == kObjectID_InputStream;
 }
 
-static AudioStreamBasicDescription StreamFormat(void) {
+static Boolean IsStream(AudioObjectID objectID) {
+    return objectID == kObjectID_Stream || objectID == kObjectID_InputStream;
+}
+
+static AudioStreamBasicDescription StreamFormat(UInt32 channels) {
     AudioStreamBasicDescription format = {0};
     format.mSampleRate = kSampleRate;
     format.mFormatID = kAudioFormatLinearPCM;
     format.mFormatFlags = kAudioFormatFlagIsFloat | kAudioFormatFlagsNativeEndian | kAudioFormatFlagIsPacked;
-    format.mBytesPerPacket = kChannels * sizeof(Float32);
+    format.mBytesPerPacket = channels * sizeof(Float32);
     format.mFramesPerPacket = 1;
-    format.mBytesPerFrame = kChannels * sizeof(Float32);
-    format.mChannelsPerFrame = kChannels;
+    format.mBytesPerFrame = channels * sizeof(Float32);
+    format.mChannelsPerFrame = channels;
     format.mBitsPerChannel = 32;
     return format;
+}
+
+static UInt32 StreamChannels(AudioObjectID stream) {
+    return stream == kObjectID_InputStream ? kInputChannels : kOutputChannels;
 }
 
 static Float32 ScalarToDecibels(Float32 scalar) {
@@ -141,6 +178,60 @@ static void SetDeviceName(CFStringRef name, pid_t owner) {
     }
 }
 
+#pragma mark - Microphone
+
+/// Property thread: appends samples to the ring.
+static void WriteMic(CFDataRef data) {
+    const Float32* samples = (const Float32*)CFDataGetBytePtr(data);
+    UInt64 frames = (UInt64)CFDataGetLength(data) / sizeof(Float32);
+    if (frames > kMicRingFrames) {  // more than the ring holds: keep the newest
+        samples += frames - kMicRingFrames;
+        frames = kMicRingFrames;
+    }
+    UInt64 written = atomic_load_explicit(&gMicWritten, memory_order_relaxed);
+    UInt64 start = written % kMicRingFrames;
+    UInt64 first = frames < kMicRingFrames - start ? frames : kMicRingFrames - start;
+    memcpy(&gMicRing[start], samples, first * sizeof(Float32));
+    memcpy(&gMicRing[0], samples + first, (frames - first) * sizeof(Float32));
+    atomic_store_explicit(&gMicWritten, written + frames, memory_order_release);
+}
+
+/// IO thread: plays the ring back with a small jitter buffer; silence when it runs dry.
+static void ReadMic(Float32* out, UInt32 frames) {
+    atomic_store_explicit(&gMicLastRead, mach_absolute_time(), memory_order_relaxed);
+    UInt64 written = atomic_load_explicit(&gMicWritten, memory_order_acquire);
+    // Idle, overflow or a producer running fast: jump to just behind the newest audio.
+    if (written - gMicRead > 3 * kMicTargetFrames) gMicRead = written - kMicTargetFrames;
+    if (!gMicPlaying && written - gMicRead >= kMicTargetFrames) gMicPlaying = true;
+    if (!gMicPlaying || written - gMicRead < frames) {
+        gMicPlaying = false;  // underrun: silence until the buffer refills
+        memset(out, 0, frames * sizeof(Float32));
+        return;
+    }
+    UInt64 start = gMicRead % kMicRingFrames;
+    UInt64 first = frames < kMicRingFrames - start ? frames : kMicRingFrames - start;
+    memcpy(out, &gMicRing[start], first * sizeof(Float32));
+    memcpy(out + first, &gMicRing[0], (frames - first) * sizeof(Float32));
+    gMicRead += frames;
+}
+
+/// Whether some app read the input recently (and the device exists).
+static Boolean MicInUseNow(void) {
+    UInt64 last = atomic_load_explicit(&gMicLastRead, memory_order_relaxed);
+    if (last == 0 || !DevicePublished()) return false;
+    return (Float64)(mach_absolute_time() - last) * gNanosecondsPerHostTick < kMicIdleNanoseconds;
+}
+
+/// Timer: tells the app when the input starts or stops being used.
+static void CheckMicInUse(void) {
+    Boolean inUse = MicInUseNow();
+    if (inUse == gMicInUse) return;
+    gMicInUse = inUse;
+    const AudioObjectPropertyAddress address = {kProperty_MicInUse, kAudioObjectPropertyScopeGlobal,
+                                                kAudioObjectPropertyElementMain};
+    NotifyChanged(kObjectID_PlugIn, 1, &address);
+}
+
 #pragma mark - IUnknown
 
 static AudioServerPlugInDriverInterface gInterface;
@@ -180,6 +271,14 @@ static OSStatus Initialize(AudioServerPlugInDriverRef driver, AudioServerPlugInH
     mach_timebase_info(&timebase);
     Float64 ticksPerSecond = 1e9 * (Float64)timebase.denom / (Float64)timebase.numer;
     gHostTicksPerFrame = ticksPerSecond / kSampleRate;
+    gNanosecondsPerHostTick = (Float64)timebase.numer / (Float64)timebase.denom;
+    if (gMicWatch == NULL) {
+        gMicWatch = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
+                                           dispatch_queue_create("iMacDisplay.mic", DISPATCH_QUEUE_SERIAL));
+        dispatch_source_set_timer(gMicWatch, dispatch_time(DISPATCH_TIME_NOW, 0), 250 * NSEC_PER_MSEC, 50 * NSEC_PER_MSEC);
+        dispatch_source_set_event_handler(gMicWatch, ^{ CheckMicInUse(); });
+        dispatch_resume(gMicWatch);
+    }
     return noErr;
 }
 
@@ -221,7 +320,8 @@ static Boolean HasProperty(AudioServerPlugInDriverRef driver, AudioObjectID obje
                s == kAudioObjectPropertyOwner || s == kAudioObjectPropertyManufacturer ||
                s == kAudioObjectPropertyOwnedObjects || s == kAudioPlugInPropertyDeviceList ||
                s == kAudioPlugInPropertyTranslateUIDToDevice || s == kAudioPlugInPropertyResourceBundle ||
-               s == kAudioObjectPropertyCustomPropertyInfoList || s == kProperty_DeviceName;
+               s == kAudioObjectPropertyCustomPropertyInfoList || s == kProperty_DeviceName ||
+               s == kProperty_MicSamples || s == kProperty_MicInUse;
     case kObjectID_Device:
         return s == kAudioObjectPropertyBaseClass || s == kAudioObjectPropertyClass ||
                s == kAudioObjectPropertyOwner || s == kAudioObjectPropertyName ||
@@ -237,6 +337,7 @@ static Boolean HasProperty(AudioServerPlugInDriverRef driver, AudioObjectID obje
                s == kAudioDevicePropertyPreferredChannelsForStereo ||
                s == kAudioDevicePropertyPreferredChannelLayout || s == kAudioDevicePropertyZeroTimeStampPeriod;
     case kObjectID_Stream:
+    case kObjectID_InputStream:
         return s == kAudioObjectPropertyBaseClass || s == kAudioObjectPropertyClass ||
                s == kAudioObjectPropertyOwner || s == kAudioObjectPropertyOwnedObjects ||
                s == kAudioStreamPropertyIsActive || s == kAudioStreamPropertyDirection ||
@@ -266,10 +367,10 @@ static OSStatus IsPropertySettable(AudioServerPlugInDriverRef driver, AudioObjec
     if (driver != gDriverRef || address == NULL || outSettable == NULL) return kAudioHardwareIllegalOperationError;
     if (!HasProperty(driver, objectID, pid, address)) return kAudioHardwareUnknownPropertyError;
     AudioObjectPropertySelector s = address->mSelector;
-    *outSettable = (objectID == kObjectID_PlugIn && s == kProperty_DeviceName) ||
-                   (objectID == kObjectID_Stream && (s == kAudioStreamPropertyIsActive ||
-                                                     s == kAudioStreamPropertyVirtualFormat ||
-                                                     s == kAudioStreamPropertyPhysicalFormat)) ||
+    *outSettable = (objectID == kObjectID_PlugIn && (s == kProperty_DeviceName || s == kProperty_MicSamples)) ||
+                   (IsStream(objectID) && (s == kAudioStreamPropertyIsActive ||
+                                           s == kAudioStreamPropertyVirtualFormat ||
+                                           s == kAudioStreamPropertyPhysicalFormat)) ||
                    (objectID == kObjectID_Volume && (s == kAudioLevelControlPropertyScalarValue ||
                                                      s == kAudioLevelControlPropertyDecibelValue)) ||
                    (objectID == kObjectID_Mute && s == kAudioBooleanControlPropertyValue);
@@ -294,22 +395,48 @@ static OSStatus ReturnObjectList(const AudioObjectID* ids, UInt32 count, UInt32 
     return noErr;
 }
 
-/// Object lists, filtered by scope where it matters (the device has output objects only).
+/// The device's streams for a scope: output first, so output stream index 0 never moves.
+static UInt32 DeviceStreams(AudioObjectPropertyScope scope, AudioObjectID* out) {
+    if (scope == kAudioObjectPropertyScopeInput) {
+        out[0] = kObjectID_InputStream;
+        return 1;
+    }
+    if (scope == kAudioObjectPropertyScopeOutput) {
+        out[0] = kObjectID_Stream;
+        return 1;
+    }
+    out[0] = kObjectID_Stream;
+    out[1] = kObjectID_InputStream;
+    return 2;
+}
+
+/// Object lists, filtered by scope where it matters.
 static UInt32 OwnedObjects(AudioObjectID objectID, AudioObjectPropertyScope scope, AudioObjectID* out) {
     switch (objectID) {
     case kObjectID_PlugIn:
         if (!DevicePublished()) return 0;
         out[0] = kObjectID_Device;
         return 1;
-    case kObjectID_Device:
-        if (scope == kAudioObjectPropertyScopeInput) return 0;
-        out[0] = kObjectID_Stream;
-        out[1] = kObjectID_Volume;
-        out[2] = kObjectID_Mute;
-        return 3;
+    case kObjectID_Device: {
+        UInt32 count = DeviceStreams(scope, out);
+        if (scope == kAudioObjectPropertyScopeInput) return count;
+        out[count++] = kObjectID_Volume;  // output controls
+        out[count++] = kObjectID_Mute;
+        return count;
+    }
     }
     return 0;
 }
+
+static UInt32 ChannelLayoutSize(UInt32 channels) {
+    return offsetof(AudioChannelLayout, mChannelDescriptions) + channels * sizeof(AudioChannelDescription);
+}
+
+static const AudioServerPlugInCustomPropertyInfo kCustomProperties[] = {
+    {kProperty_DeviceName, kAudioServerPlugInCustomPropertyDataTypeCFString, kAudioServerPlugInCustomPropertyDataTypeNone},
+    {kProperty_MicSamples, kAudioServerPlugInCustomPropertyDataTypeCFPropertyList, kAudioServerPlugInCustomPropertyDataTypeNone},
+    {kProperty_MicInUse, kAudioServerPlugInCustomPropertyDataTypeCFPropertyList, kAudioServerPlugInCustomPropertyDataTypeNone},
+};
 
 static OSStatus GetPropertyDataSize(AudioServerPlugInDriverRef driver, AudioObjectID objectID, pid_t pid,
                                     const AudioObjectPropertyAddress* address, UInt32 qualifierSize,
@@ -317,7 +444,7 @@ static OSStatus GetPropertyDataSize(AudioServerPlugInDriverRef driver, AudioObje
     if (driver != gDriverRef || address == NULL || outDataSize == NULL) return kAudioHardwareIllegalOperationError;
     if (!HasProperty(driver, objectID, pid, address)) return kAudioHardwareUnknownPropertyError;
     AudioObjectPropertySelector s = address->mSelector;
-    AudioObjectID ids[3];
+    AudioObjectID ids[4];
 
     switch (s) {
     case kAudioObjectPropertyBaseClass:
@@ -351,6 +478,10 @@ static OSStatus GetPropertyDataSize(AudioServerPlugInDriverRef driver, AudioObje
     case kProperty_DeviceName:
         *outDataSize = sizeof(CFStringRef);
         return noErr;
+    case kProperty_MicSamples:
+    case kProperty_MicInUse:
+        *outDataSize = sizeof(CFPropertyListRef);
+        return noErr;
     case kAudioObjectPropertyOwnedObjects:
     case kAudioPlugInPropertyDeviceList:
         *outDataSize = OwnedObjects(objectID, address->mScope, ids) * sizeof(AudioObjectID);
@@ -359,7 +490,7 @@ static OSStatus GetPropertyDataSize(AudioServerPlugInDriverRef driver, AudioObje
         *outDataSize = sizeof(AudioObjectID);
         return noErr;
     case kAudioDevicePropertyStreams:
-        *outDataSize = address->mScope == kAudioObjectPropertyScopeInput ? 0 : sizeof(AudioObjectID);
+        *outDataSize = DeviceStreams(address->mScope, ids) * sizeof(AudioObjectID);
         return noErr;
     case kAudioObjectPropertyControlList:
         *outDataSize = 2 * sizeof(AudioObjectID);
@@ -375,7 +506,7 @@ static OSStatus GetPropertyDataSize(AudioServerPlugInDriverRef driver, AudioObje
         *outDataSize = 2 * sizeof(UInt32);
         return noErr;
     case kAudioDevicePropertyPreferredChannelLayout:
-        *outDataSize = offsetof(AudioChannelLayout, mChannelDescriptions) + kChannels * sizeof(AudioChannelDescription);
+        *outDataSize = ChannelLayoutSize(address->mScope == kAudioObjectPropertyScopeInput ? kInputChannels : kOutputChannels);
         return noErr;
     case kAudioStreamPropertyVirtualFormat:
     case kAudioStreamPropertyPhysicalFormat:
@@ -392,7 +523,7 @@ static OSStatus GetPropertyDataSize(AudioServerPlugInDriverRef driver, AudioObje
         *outDataSize = sizeof(Float32);
         return noErr;
     case kAudioObjectPropertyCustomPropertyInfoList:
-        *outDataSize = sizeof(AudioServerPlugInCustomPropertyInfo);
+        *outDataSize = sizeof(kCustomProperties);
         return noErr;
     }
     return kAudioHardwareUnknownPropertyError;
@@ -406,7 +537,7 @@ static OSStatus GetPropertyData(AudioServerPlugInDriverRef driver, AudioObjectID
     }
     if (!HasProperty(driver, objectID, pid, address)) return kAudioHardwareUnknownPropertyError;
     AudioObjectPropertySelector s = address->mSelector;
-    AudioObjectID ids[3];
+    AudioObjectID ids[4];
 
     // Properties shared by several objects.
     switch (s) {
@@ -420,7 +551,8 @@ static OSStatus GetPropertyData(AudioServerPlugInDriverRef driver, AudioObjectID
         switch (objectID) {
         case kObjectID_PlugIn: RETURN_VALUE(AudioClassID, kAudioPlugInClassID);
         case kObjectID_Device: RETURN_VALUE(AudioClassID, kAudioDeviceClassID);
-        case kObjectID_Stream: RETURN_VALUE(AudioClassID, kAudioStreamClassID);
+        case kObjectID_Stream:
+        case kObjectID_InputStream: RETURN_VALUE(AudioClassID, kAudioStreamClassID);
         case kObjectID_Volume: RETURN_VALUE(AudioClassID, kAudioVolumeControlClassID);
         default: RETURN_VALUE(AudioClassID, kAudioMuteControlClassID);
         }
@@ -449,23 +581,27 @@ static OSStatus GetPropertyData(AudioServerPlugInDriverRef driver, AudioObjectID
         }
         case kAudioPlugInPropertyResourceBundle:
             RETURN_VALUE(CFStringRef, CFSTR(""));
-        case kAudioObjectPropertyCustomPropertyInfoList: {
-            AudioServerPlugInCustomPropertyInfo info = {kProperty_DeviceName,
-                                                        kAudioServerPlugInCustomPropertyDataTypeCFString,
-                                                        kAudioServerPlugInCustomPropertyDataTypeNone};
-            RETURN_VALUE(AudioServerPlugInCustomPropertyInfo, info);
-        }
+        case kAudioObjectPropertyCustomPropertyInfoList:
+            if (inDataSize < sizeof(kCustomProperties)) return kAudioHardwareBadPropertySizeError;
+            memcpy(outData, kCustomProperties, sizeof(kCustomProperties));
+            *outDataSize = sizeof(kCustomProperties);
+            return noErr;
         case kProperty_DeviceName: {
             pthread_mutex_lock(&gMutex);
             CFStringRef name = gDeviceName != NULL ? CFStringCreateCopy(NULL, gDeviceName) : CFSTR("");
             pthread_mutex_unlock(&gMutex);
             RETURN_VALUE(CFStringRef, name);
         }
+        case kProperty_MicSamples:  // write-only in practice
+            RETURN_VALUE(CFPropertyListRef, CFDataCreate(NULL, NULL, 0));
+        case kProperty_MicInUse:
+            RETURN_VALUE(CFPropertyListRef, CFRetain(MicInUseNow() ? kCFBooleanTrue : kCFBooleanFalse));
         }
     }
 
     // Device.
     if (objectID == kObjectID_Device) {
+        Boolean input = address->mScope == kAudioObjectPropertyScopeInput;
         switch (s) {
         case kAudioObjectPropertyName: {
             pthread_mutex_lock(&gMutex);
@@ -486,19 +622,16 @@ static OSStatus GetPropertyData(AudioServerPlugInDriverRef driver, AudioObjectID
             RETURN_VALUE(UInt32, running);
         }
         case kAudioDevicePropertyDeviceCanBeDefaultDevice:
+            RETURN_VALUE(UInt32, 1);  // pickable as output and as input
         case kAudioDevicePropertyDeviceCanBeDefaultSystemDevice:
-            RETURN_VALUE(UInt32, address->mScope != kAudioObjectPropertyScopeInput);
+            RETURN_VALUE(UInt32, !input);
         case kAudioDevicePropertyLatency:
         case kAudioDevicePropertySafetyOffset:
         case kAudioDevicePropertyIsHidden:
             RETURN_VALUE(UInt32, 0);
         case kAudioDevicePropertyZeroTimeStampPeriod: RETURN_VALUE(UInt32, kZeroTimeStampPeriod);
         case kAudioDevicePropertyStreams:
-            if (address->mScope == kAudioObjectPropertyScopeInput) {
-                *outDataSize = 0;
-                return noErr;
-            }
-            RETURN_VALUE(AudioObjectID, kObjectID_Stream);
+            return ReturnObjectList(ids, DeviceStreams(address->mScope, ids), inDataSize, outDataSize, outData);
         case kAudioObjectPropertyControlList: {
             const AudioObjectID controls[] = {kObjectID_Volume, kObjectID_Mute};
             return ReturnObjectList(controls, 2, inDataSize, outDataSize, outData);
@@ -511,44 +644,52 @@ static OSStatus GetPropertyData(AudioServerPlugInDriverRef driver, AudioObjectID
         case kAudioDevicePropertyPreferredChannelsForStereo: {
             if (inDataSize < 2 * sizeof(UInt32)) return kAudioHardwareBadPropertySizeError;
             ((UInt32*)outData)[0] = 1;
-            ((UInt32*)outData)[1] = 2;
+            ((UInt32*)outData)[1] = input ? 1 : 2;  // the mono mic feeds both sides
             *outDataSize = 2 * sizeof(UInt32);
             return noErr;
         }
         case kAudioDevicePropertyPreferredChannelLayout: {
-            UInt32 size = offsetof(AudioChannelLayout, mChannelDescriptions) + kChannels * sizeof(AudioChannelDescription);
+            UInt32 channels = input ? kInputChannels : kOutputChannels;
+            UInt32 size = ChannelLayoutSize(channels);
             if (inDataSize < size) return kAudioHardwareBadPropertySizeError;
             AudioChannelLayout* layout = outData;
             memset(layout, 0, size);
             layout->mChannelLayoutTag = kAudioChannelLayoutTag_UseChannelDescriptions;
-            layout->mNumberChannelDescriptions = kChannels;
-            layout->mChannelDescriptions[0].mChannelLabel = kAudioChannelLabel_Left;
-            layout->mChannelDescriptions[1].mChannelLabel = kAudioChannelLabel_Right;
+            layout->mNumberChannelDescriptions = channels;
+            if (input) {
+                layout->mChannelDescriptions[0].mChannelLabel = kAudioChannelLabel_Mono;
+            } else {
+                layout->mChannelDescriptions[0].mChannelLabel = kAudioChannelLabel_Left;
+                layout->mChannelDescriptions[1].mChannelLabel = kAudioChannelLabel_Right;
+            }
             *outDataSize = size;
             return noErr;
         }
         }
     }
 
-    // Stream.
-    if (objectID == kObjectID_Stream) {
+    // Streams.
+    if (IsStream(objectID)) {
+        Boolean input = objectID == kObjectID_InputStream;
+        UInt32 channels = StreamChannels(objectID);
         switch (s) {
         case kAudioStreamPropertyIsActive: {
             pthread_mutex_lock(&gMutex);
-            UInt32 active = gStreamActive;
+            UInt32 active = input ? gInputStreamActive : gStreamActive;
             pthread_mutex_unlock(&gMutex);
             RETURN_VALUE(UInt32, active);
         }
-        case kAudioStreamPropertyDirection: RETURN_VALUE(UInt32, 0);  // 0 = output
-        case kAudioStreamPropertyTerminalType: RETURN_VALUE(UInt32, kAudioStreamTerminalTypeSpeaker);
+        case kAudioStreamPropertyDirection: RETURN_VALUE(UInt32, input ? 1 : 0);  // 1 = input
+        case kAudioStreamPropertyTerminalType:
+            RETURN_VALUE(UInt32, input ? kAudioStreamTerminalTypeMicrophone : kAudioStreamTerminalTypeSpeaker);
         case kAudioStreamPropertyStartingChannel: RETURN_VALUE(UInt32, 1);
         case kAudioStreamPropertyLatency: RETURN_VALUE(UInt32, 0);
         case kAudioStreamPropertyVirtualFormat:
         case kAudioStreamPropertyPhysicalFormat:
-            RETURN_VALUE(AudioStreamBasicDescription, StreamFormat());
+            RETURN_VALUE(AudioStreamBasicDescription, StreamFormat(channels));
         case kAudioStreamPropertyAvailableVirtualFormats:
         case kAudioStreamPropertyAvailablePhysicalFormats: {
-            AudioStreamRangedDescription ranged = {StreamFormat(), {kSampleRate, kSampleRate}};
+            AudioStreamRangedDescription ranged = {StreamFormat(channels), {kSampleRate, kSampleRate}};
             RETURN_VALUE(AudioStreamRangedDescription, ranged);
         }
         }
@@ -614,21 +755,31 @@ static OSStatus SetPropertyData(AudioServerPlugInDriverRef driver, AudioObjectID
         return noErr;
     }
 
-    if (objectID == kObjectID_Stream) {
+    if (objectID == kObjectID_PlugIn && s == kProperty_MicSamples) {
+        if (inDataSize < sizeof(CFPropertyListRef)) return kAudioHardwareBadPropertySizeError;
+        CFPropertyListRef value = *(const CFPropertyListRef*)inData;
+        if (value == NULL || CFGetTypeID(value) != CFDataGetTypeID()) return kAudioHardwareIllegalOperationError;
+        WriteMic((CFDataRef)value);
+        return noErr;
+    }
+
+    if (IsStream(objectID)) {
+        Boolean input = objectID == kObjectID_InputStream;
         if (s == kAudioStreamPropertyIsActive) {
             if (inDataSize < sizeof(UInt32)) return kAudioHardwareBadPropertySizeError;
             pthread_mutex_lock(&gMutex);
-            gStreamActive = *(const UInt32*)inData != 0;
+            if (input) gInputStreamActive = *(const UInt32*)inData != 0;
+            else gStreamActive = *(const UInt32*)inData != 0;
             pthread_mutex_unlock(&gMutex);
             const AudioObjectPropertyAddress changed = {kAudioStreamPropertyIsActive, kAudioObjectPropertyScopeGlobal,
                                                         kAudioObjectPropertyElementMain};
-            NotifyChanged(kObjectID_Stream, 1, &changed);
+            NotifyChanged(objectID, 1, &changed);
             return noErr;
         }
         // Only the one supported format can be "set".
         if (inDataSize < sizeof(AudioStreamBasicDescription)) return kAudioHardwareBadPropertySizeError;
         const AudioStreamBasicDescription* format = inData;
-        AudioStreamBasicDescription supported = StreamFormat();
+        AudioStreamBasicDescription supported = StreamFormat(StreamChannels(objectID));
         if (format->mSampleRate != supported.mSampleRate || format->mFormatID != supported.mFormatID ||
             format->mChannelsPerFrame != supported.mChannelsPerFrame ||
             format->mBitsPerChannel != supported.mBitsPerChannel) {
@@ -714,7 +865,7 @@ static OSStatus GetZeroTimeStamp(AudioServerPlugInDriverRef driver, AudioObjectI
 
 static OSStatus WillDoIOOperation(AudioServerPlugInDriverRef driver, AudioObjectID device, UInt32 client,
                                   UInt32 operation, Boolean* outWillDo, Boolean* outInPlace) {
-    *outWillDo = operation == kAudioServerPlugInIOOperationWriteMix;
+    *outWillDo = operation == kAudioServerPlugInIOOperationWriteMix || operation == kAudioServerPlugInIOOperationReadInput;
     *outInPlace = true;
     return noErr;
 }
@@ -724,10 +875,14 @@ static OSStatus BeginIOOperation(AudioServerPlugInDriverRef d, AudioObjectID dev
     return noErr;
 }
 
-/// The mixed output is dropped: the app captures it with a process tap on this device.
+/// Output: the mix is dropped (the app captures it with a process tap on this device).
+/// Input: the iMac's microphone, from the ring buffer.
 static OSStatus DoIOOperation(AudioServerPlugInDriverRef d, AudioObjectID device, AudioObjectID stream, UInt32 client,
                               UInt32 operation, UInt32 frames, const AudioServerPlugInIOCycleInfo* info,
                               void* mainBuffer, void* secondaryBuffer) {
+    if (operation == kAudioServerPlugInIOOperationReadInput && stream == kObjectID_InputStream && mainBuffer != NULL) {
+        ReadMic((Float32*)mainBuffer, frames);
+    }
     return noErr;
 }
 

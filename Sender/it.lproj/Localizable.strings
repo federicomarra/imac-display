@@ -66,8 +66,8 @@
 "System audio could not be captured (%@, error %d). Check “System Audio Recording” in System Settings → Privacy & Security." = "Impossibile catturare l'audio di sistema (%1$@, errore %2$d). Controlla “Registrazione audio di sistema” in Impostazioni di Sistema → Privacy e sicurezza.";
 
 /* Audio output (driver) */
-"Install the audio output to pick the iMac in Sound settings, with volume and mute, while connected." = "Installa l'uscita audio per scegliere l'iMac nelle impostazioni Suono, con volume e muto, mentre sei collegato.";
+"Install the audio output to pick the iMac's speakers and microphone in Sound settings while connected." = "Installa l'uscita audio per scegliere altoparlanti e microfono dell'iMac nelle impostazioni Suono mentre sei collegato.";
 "Install Audio Output…" = "Installa uscita audio…";
-"While connected, pick the iMac as the output in Sound settings or in the menu bar." = "Quando sei collegato, scegli l'iMac come uscita nelle impostazioni Suono o nella barra dei menu.";
+"While connected, pick the iMac as the output or the input (microphone) in Sound settings or in the menu bar." = "Quando sei collegato, scegli l'iMac come uscita o come ingresso (microfono) nelle impostazioni Suono o nella barra dei menu.";
 "This build of iMacDisplay doesn't include the audio driver. Build it with scripts/make-dmg.sh." = "Questa versione di iMacDisplay non contiene il driver audio. Creala con scripts/make-dmg.sh.";
 "The audio driver could not be installed." = "Impossibile installare il driver audio.";

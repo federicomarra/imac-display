@@ -39,15 +39,15 @@ struct SettingsView: View {
 
             Section("Audio and input") {
                 Toggle("Play the Mac's sound on the iMac", isOn: $settings.audioEnabled)
-                if settings.audioEnabled && AudioOutputDevice.bundledDriverURL != nil {
+                if AudioOutputDevice.bundledDriverURL != nil {
                     if controller.audioOutputNeedsInstall {
                         HStack {
-                            Text("Install the audio output to pick the iMac in Sound settings, with volume and mute, while connected.")
+                            Text("Install the audio output to pick the iMac's speakers and microphone in Sound settings while connected.")
                             Spacer()
                             Button("Install Audio Output…") { controller.installAudioOutput() }
                         }
                     } else {
-                        Text("While connected, pick the iMac as the output in Sound settings or in the menu bar.")
+                        Text("While connected, pick the iMac as the output or the input (microphone) in Sound settings or in the menu bar.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }

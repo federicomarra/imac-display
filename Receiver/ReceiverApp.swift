@@ -30,6 +30,7 @@ final class ReceiverAppDelegate: NSObject, NSApplicationDelegate {
         InputCapture.setSystemShortcuts(enabled: true)
         // Ask now: once a Mac is connected, the iMac's keyboard and mouse belong to it.
         InputCapture.requestAccessibility()
+        MicCapture.requestAccess()
         setUpLoginItem()
         buildMenu()
 

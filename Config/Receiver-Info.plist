@@ -32,6 +32,8 @@
 	<true/>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>iMacDisplay Receiver lets your Mac find this iMac on the local network.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>iMacDisplay Receiver lets your Mac use this iMac’s microphone while an app on the Mac needs it.</string>
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
 </dict>

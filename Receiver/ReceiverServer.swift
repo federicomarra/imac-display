@@ -27,6 +27,7 @@ final class ReceiverServer {
     private var statsTimer: DispatchSourceTimer?
     private var framesReceived = 0
     private let volume = SystemVolume()
+    private let mic = MicCapture()
     /// Last volume both sides agree on, so an echo isn't sent back (queue).
     private var lastVolume: AudioVolumeMessage?
 
@@ -77,6 +78,9 @@ final class ReceiverServer {
             }
         }
         volume.start()
+        mic.onSamples = { [weak self] samples in
+            self?.queue.async { self?.active?.connection.send(.micData, samples) }
+        }
     }
 
     func start() {
@@ -158,6 +162,7 @@ final class ReceiverServer {
         lastVolume = nil
         stopStatsTimer()
         audio.stop()
+        DispatchQueue.main.async { self.mic.stop() }
         DispatchQueue.main.async { self.videoView.reset() }
         publish(.waiting)
     }
@@ -261,6 +266,10 @@ final class ReceiverServer {
             }
         case .audioData:
             audio.enqueue(payload)
+        case .micControl:
+            // The Mac uses the iMac's microphone only while an app there reads it.
+            guard let control = JSONCoding.decode(MicControlMessage.self, from: payload) else { return }
+            DispatchQueue.main.async { control.active ? self.mic.start() : self.mic.stop() }
         case .audioVolume:
             guard let level = JSONCoding.decode(AudioVolumeMessage.self, from: payload) else { return }
             lastVolume = level

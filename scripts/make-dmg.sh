@@ -26,6 +26,9 @@ mkdir -p "$driver/Contents/MacOS"
 cp AudioDriver/Info.plist "$driver/Contents/"
 clang -bundle -arch arm64 -arch x86_64 -mmacosx-version-min=14.2 -O2 -Wall \
   -framework CoreFoundation -o "$driver/Contents/MacOS/iMacDisplayAudio" AudioDriver/iMacDisplayAudio.c
+# Self-check of the driver (speaker and microphone paths); stops the build if it fails.
+clang -Wall -framework CoreFoundation -o build/driver-test AudioDriver/driver-test.c
+build/driver-test
 
 # Sign with the stable certificate from scripts/make-signing-cert.sh, so macOS
 # keeps the apps' permissions across versions. Without it they stay ad-hoc

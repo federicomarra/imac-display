@@ -159,7 +159,7 @@ final class SenderController: ObservableObject {
     /// Called on the network queue.
     private func received(_ type: MessageType, _ payload: Data) {
         switch type {
-        case .inputEvent, .pong, .requestKeyframe, .receiverStats, .audioVolume:
+        case .inputEvent, .pong, .requestKeyframe, .receiverStats, .audioVolume, .micData:
             session?.handle(type, payload)
         default:
             DispatchQueue.main.async { self.handleControlMessage(type, payload) }
