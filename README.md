@@ -16,7 +16,8 @@ Retina iMacs never supported Target Display Mode, so no cable can make the Mac s
 - **Adaptive quality**: when the link can't keep up, iMacDisplay lowers the frame rate first (configurable: resolution or compression instead).
 - **Brightness, gamma and warmth** of the iMac screen controlled from the Mac's menu bar.
 - **Audio**: the Mac's sound plays on the iMac only (the Mac's speakers are muted while streaming).
-- **Keyboard and mouse** connected to the iMac control the Mac. ⌃⌥⌘⌫ gives them back to the iMac.
+- **Keyboard, mouse and trackpad** connected to the iMac control the Mac for the whole connection, with every shortcut (⌘Tab, ⌘Space, Mission Control, screenshots, ⌥⌘Esc…), the special keys (volume, brightness, media) and trackpad gestures translated into the same actions on the Mac (Spaces, Mission Control, App Exposé, pinch to zoom, two-finger back/forward). They return to the iMac when the connection ends.
+- **Microphone**: while connected, the iMac's microphone is an input of the Mac (Sound → Input); it is on only while an app on the Mac uses it. Needs the audio output installed.
 - **Automatic discovery** (Bonjour) and a **one-time pairing code**.
 - Picks the fastest link automatically: **Thunderbolt cable** (Thunderbolt Bridge), **Ethernet** or **Wi-Fi**.
 - The receiver opens at login on the iMac.
@@ -37,7 +38,7 @@ Both computers must be on the same network, or connected with a Thunderbolt cabl
 - **The image is compressed.** Text is sharp on a cable or good Ethernet; on Wi-Fi expect artifacts or a lower frame rate.
 - **4K at 60 Hz is at the edge of what the iMac can decode.** Its processor (Broadwell) decodes H.264 in hardware but not HEVC, and 4096 × 2304 at 60 fps is beyond the official H.264 Level 5.2 limit (about 56 fps). If the image stutters, set the maximum frame rate to 45 fps.
 - **Private API.** The virtual screen uses Apple's private `CGVirtualDisplay` API (also used by BetterDisplay and DeskPad). A macOS update could break it.
-- **Some iMac shortcuts stay on the iMac.** Spotlight (⌘Space) and Mission Control shortcuts are handled by the iMac's system before the app sees them. Turn them off on the iMac in System Preferences → Keyboard → Shortcuts if you want them to reach the Mac.
+- **While connected, the iMac's input belongs to the Mac.** There is no key to take it back: disconnect from the Mac (if the network drops, it returns after a few seconds). The iMac's system shortcuts are suspended with a private API while connected. Gestures follow the iMac's Trackpad settings; App Exposé needs its gesture turned on there.
 
 ## Build
 
@@ -70,6 +71,7 @@ It creates a free self-signed "iMacDisplay Signing" certificate in your keychain
    xattr -dr com.apple.quarantine "/Applications/iMacDisplay Receiver.app"
    ```
 3. The receiver goes full screen and waits. It adds itself to the login items automatically (menu *iMacDisplay Receiver → Open at Login* to change this).
+4. **Before connecting**, allow what it asks for on the iMac: **Accessibility** (System Preferences → Security & Privacy → Privacy → Accessibility), so every shortcut, special key and gesture reaches the Mac, and **Microphone**. Once a Mac is connected the iMac's keyboard and mouse belong to it, so these can't be clicked then.
 
 ## First connection
 
@@ -93,7 +95,8 @@ Connect them and macOS creates a *Thunderbolt Bridge* network on both computers 
 Mac                                                    iMac
 CGVirtualDisplay → ScreenCaptureKit → VideoToolbox ─┐
 Core Audio process tap ─────────────────────────────┼─ TCP (Bonjour) ─→ AVSampleBufferDisplayLayer
-CGEvent ←───────────────────────────────────────────┘                   AVAudioEngine, NSEvent
+CGEvent ←───────────────────────────────────────────┤                   AVAudioEngine, CGEventTap
+HAL driver input (microphone) ←─────────────────────┘                   AVAudioEngine input
 ```
 
 - `Shared/` — wire protocol (length-prefixed messages over TCP) used by both apps.
@@ -109,9 +112,9 @@ The stream is **not encrypted** (meant for a trusted home network). Pairing uses
 
 Usa un vecchio iMac (pensato per il 21,5" Retina 4K, fine 2015, con macOS 12 Monterey) come secondo schermo di un Mac con chip Apple, senza hardware aggiuntivo. Gli iMac Retina non hanno mai supportato la Modalità Monitor Esterno, quindi nessun cavo può farli vedere al Mac come un monitor vero: iMacDisplay lo fa via software.
 
-**Cosa fa:** estende la scrivania come un monitor in HDMI (risoluzione e disposizione da Impostazioni di Sistema → Schermi); risoluzione Retina fino a 60 fps; qualità adattiva (di default abbassa prima il frame rate, configurabile); luminosità, gamma e temperatura colore dell'iMac regolabili dalla barra dei menu del Mac; audio del Mac solo sull'iMac; tastiera e mouse dell'iMac controllano il Mac (⌃⌥⌘⌫ li restituisce all'iMac); ricerca automatica e codice di abbinamento la prima volta; sceglie da solo il collegamento più veloce tra cavo Thunderbolt, Ethernet e Wi-Fi; si apre al login sull'iMac; interfaccia in italiano e inglese.
+**Cosa fa:** estende la scrivania come un monitor in HDMI (risoluzione e disposizione da Impostazioni di Sistema → Schermi); risoluzione Retina fino a 60 fps; qualità adattiva (di default abbassa prima il frame rate, configurabile); luminosità, gamma e temperatura colore dell'iMac regolabili dalla barra dei menu del Mac; audio del Mac solo sull'iMac; tastiera, mouse e trackpad dell'iMac controllano il Mac per tutta la connessione, con tutte le scorciatoie (⌘Tab, ⌘Spazio, Mission Control, screenshot, ⌥⌘Esc…), i tasti speciali e i gesti tradotti nelle stesse azioni sul Mac, e tornano all'iMac solo scollegandosi; il microfono dell'iMac è un ingresso del Mac (Suono → Ingresso), acceso solo mentre un'app sul Mac lo usa; ricerca automatica e codice di abbinamento la prima volta; sceglie da solo il collegamento più veloce tra cavo Thunderbolt, Ethernet e Wi-Fi; si apre al login sull'iMac; interfaccia in italiano e inglese.
 
-**Limiti:** non è un monitor vero (funziona solo con entrambe le app aperte, niente schermata di avvio o login); l'immagine è compressa; il 4K a 60 Hz è al limite di decodifica dell'iMac (se scatta, imposta 45 fps); lo schermo virtuale usa un'API privata di Apple che un aggiornamento di macOS potrebbe rompere; Spotlight e Mission Control dell'iMac restano all'iMac, a meno di disattivarne le scorciatoie sull'iMac.
+**Limiti:** non è un monitor vero (funziona solo con entrambe le app aperte, niente schermata di avvio o login); l'immagine è compressa; il 4K a 60 Hz è al limite di decodifica dell'iMac (se scatta, imposta 45 fps); lo schermo virtuale usa un'API privata di Apple che un aggiornamento di macOS potrebbe rompere; durante la connessione l'input dell'iMac appartiene al Mac (nessun tasto per riprenderlo: scollegati dal Mac) e le scorciatoie di sistema dell'iMac sono sospese con un'API privata. Prima di collegarti, sull'iMac concedi ad iMacDisplay Receiver **Accessibilità** e **Microfono**.
 
 **Compilazione:** apri `iMacDisplay.xcodeproj` in Xcode 16+. Schema **iMacDisplay** → *Run* per il Mac. Schema **iMacDisplay Receiver** → *Build*, poi copia `iMacDisplay Receiver.app` sull'iMac (è universale, gira anche su Intel). Oppure da Terminale `scripts/make-dmg.sh` crea entrambe le app in `build/Release/` e il DMG in `dist/iMacDisplay.dmg`. Per non dover ridare i permessi (Registrazione schermo, Accessibilità…) a ogni aggiornamento, esegui una volta `scripts/make-signing-cert.sh`: crea un certificato gratuito "iMacDisplay Signing" nel portachiavi e, se `gh` è collegato, lo salva nei secret del repo per le Release. Al primo avvio sull'iMac: clic destro → *Apri*, oppure `xattr -dr com.apple.quarantine "/Applications/iMacDisplay Receiver.app"`.
 
